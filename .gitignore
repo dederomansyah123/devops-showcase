@@ -1,0 +1,33 @@
+# Secrets & state — never commit
+*.tfstate
+*.tfstate.*
+*.tfvars
+.env
+*.env
+!*.env.example
+secrets.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*.p12
+kubeconfig*
+
+# Terraform
+.terraform/
+.terraform.lock.hcl
+terraform.exe
+
+# Build / deps
+node_modules/
+build/
+dist/
+target/
+.gradle/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

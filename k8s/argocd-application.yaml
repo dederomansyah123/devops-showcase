@@ -1,0 +1,25 @@
+# =============================================================================
+# Argo CD Application (SANITIZED). One per target cluster: Argo watches the
+# env/tenant branch of the GitOps repo and reconciles it — automated sync,
+# self-heal (revert manual drift) and prune (delete what left Git).
+# =============================================================================
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: app-core
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://git.example.com/org/gitops-manifests
+    targetRevision: env-staging     # branch per environment / tenant
+    path: .
+  destination:
+    server: https://cluster-a.example.internal:6443
+    namespace: default
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

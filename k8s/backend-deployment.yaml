@@ -1,0 +1,53 @@
+# =============================================================================
+# Backend Deployment (SANITIZED). Demonstrates the GitOps + secrets pattern:
+#   - argocd-image-updater annotations drive automatic tag updates
+#   - env comes from a Secret via envFrom (NEVER inline plaintext)
+#   - deployed version is stamped onto every log line via the downward API
+#   - a readiness probe gates traffic
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-backend
+  annotations:
+    argocd-image-updater.argoproj.io/image-list: backend=registry.example.com/app-backend
+    argocd-image-updater.argoproj.io/backend.allow-tags: regexp:^main-.*
+    argocd-image-updater.argoproj.io/backend.update-strategy: latest
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: app-backend
+  template:
+    metadata:
+      labels:
+        app: app-backend
+      annotations:
+        logging.enabled: "true"          # collected by Grafana Alloy
+        app.version: "REPLACED_BY_CI"    # image tag, becomes a Loki label
+    spec:
+      imagePullSecrets:
+        - name: regcred
+      containers:
+        - name: app-backend
+          image: registry.example.com/app-backend:REPLACED_BY_CI
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: app-backend-env    # created by the RBAC-scoped Job, not committed
+          env:
+            - name: APP_VERSION
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['app.version']
+            - name: TZ
+              value: "Asia/Jakarta"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3

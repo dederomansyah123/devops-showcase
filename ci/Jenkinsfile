@@ -1,0 +1,149 @@
+// =====================================================================
+// Representative Jenkins pipeline (SANITIZED).
+//
+// Mirrors the shape of the production flagship pipeline: a reusable
+// toolchain image, a two-database integration matrix under Testcontainers
+// (Docker-out-of-Docker), supply-chain + architecture gates, image push to
+// a private registry, an SSH/Compose deploy, and a nightly path for the
+// slow checks. Hostnames and credentials are placeholders / Jenkins
+// credential IDs — no secret is committed.
+// =====================================================================
+
+def toolchain(Map args) {
+    // Run a command inside the toolchain image over the mounted workspace.
+    // withDocker=true adds the Docker socket + host network that
+    // Testcontainers needs; granted only to stages that require it.
+    String dockerBits = args.get('withDocker', false) ? """--network host \\
+        -v /var/run/docker.sock:/var/run/docker.sock \\
+        --group-add \$(getent group docker | cut -d: -f3)""" : ''
+    sh """
+        docker run --rm -u "\$(id -u):\$(id -g)" \\
+            -v "\$PWD":/src -w /src \\
+            -v ${GRADLE_CACHE_DIR}:/gradle-cache -e GRADLE_USER_HOME=/gradle-cache \\
+            ${dockerBits} ${TOOLCHAIN_IMAGE} sh -c '${args.cmd}'
+    """
+}
+
+def isScheduledRun() {
+    return !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
+}
+
+pipeline {
+    agent any
+
+    triggers { cron('H 20 * * *') }          // nightly verification path
+
+    options {
+        timestamps()
+        timeout(time: 4, unit: 'HOURS')
+        disableConcurrentBuilds()            // one Docker daemon, one cache, one deploy target
+    }
+
+    environment {
+        DEPLOY_SERVER   = 'deploy.example.internal'
+        DEPLOY_USER     = 'deployer'
+        DEPLOY_PATH     = '/deployments/app'
+        DOCKER_REGISTRY = 'registry.example.com'
+
+        APP_NAME        = 'app'
+        COMMIT_HASH     = sh(returnStdout: true, script: 'git rev-parse --short HEAD').trim()
+        IMAGE_TAG       = "${env.GIT_BRANCH?.replaceAll('/', '-')}-${COMMIT_HASH}"
+        IMAGE           = "${DOCKER_REGISTRY}/${APP_NAME}:${IMAGE_TAG}"
+        TOOLCHAIN_IMAGE = "${APP_NAME}-toolchain:${IMAGE_TAG}"
+        GRADLE_CACHE_DIR = '/var/lib/jenkins/caches/app-gradle'
+    }
+
+    stages {
+        // Toolchain (JDK + Node + git) used as a toolchain only; source is
+        // mounted, not copied. Retried because BuildKit resolves the FROM
+        // manifest over the network even on a cache hit.
+        stage('Toolchain') {
+            steps { retry(3) { sh "docker build -f docker/Dockerfile --target toolchain -t ${TOOLCHAIN_IMAGE} ." } }
+        }
+
+        // Cheap gates first, in parallel — fail fast on trivial problems.
+        stage('Static gates') {
+            when { expression { !isScheduledRun() } }
+            parallel {
+                stage('ArchUnit rule self-tests') {
+                    steps { toolchain(cmd: './gradlew :archunit-rules:test --no-daemon') }
+                }
+                stage('Dependency legitimacy') {
+                    steps { sh 'python3 -m venv .venv && . .venv/bin/activate && pip install -q slopcheck && slopcheck scan frontend/package.json --json > slopcheck.json' }
+                    post { always { archiveArtifacts artifacts: 'slopcheck.json', allowEmptyArchive: true } }
+                }
+            }
+        }
+
+        // Two-DB integration matrix — the core gate, and the reason the
+        // Docker socket is mounted. Sequential (shared daemon): reliable beats fast.
+        stage('check (PostgreSQL)') {
+            when { expression { !isScheduledRun() } }
+            steps { toolchain(withDocker: true, cmd: './gradlew check -Pdb=postgres --no-daemon') }
+            post { always { junit allowEmptyResults: true, testResults: '**/build/test-results/**/*.xml' } }
+        }
+        stage('check (Oracle)') {
+            when { expression { !isScheduledRun() } }
+            steps { toolchain(withDocker: true, cmd: './gradlew check -Pdb=oracle --no-daemon') }
+            post { always { junit allowEmptyResults: true, testResults: '**/build/test-results/**/*.xml' } }
+        }
+
+        // Slow, non-blocking checks run only on the nightly timer: they
+        // verify a native image that is never deployed, and scan for newly
+        // published CVEs against unchanged commits.
+        stage('OWASP + native-image (nightly)') {
+            when { expression { isScheduledRun() } }
+            steps {
+                toolchain(cmd: './gradlew dependencyCheckAggregate --no-daemon')
+                toolchain(cmd: './gradlew :app:nativeCompile --no-daemon && bash ci/native-smoke-test.sh')
+            }
+            post { always { archiveArtifacts artifacts: '**/reports/dependency-check-report.html', allowEmptyArchive: true } }
+        }
+
+        stage('Build & Push') {
+            when { expression { !isScheduledRun() } }
+            steps {
+                sh "docker build -f docker/Dockerfile -t ${IMAGE} ."
+                withCredentials([usernamePassword(credentialsId: 'registry-credentials',
+                        usernameVariable: 'REG_USER', passwordVariable: 'REG_PASS')]) {
+                    sh "echo \$REG_PASS | docker login ${DOCKER_REGISTRY} -u \$REG_USER --password-stdin && docker push ${IMAGE}"
+                }
+            }
+        }
+
+        // Plane A — SSH + Docker Compose. compose.yaml is the source of
+        // truth; the server .env is never overwritten, only IMAGE_TAG is set.
+        stage('Deploy') {
+            when { expression { !isScheduledRun() } }
+            steps {
+                sh """
+                    scp -o StrictHostKeyChecking=no compose.yaml ${DEPLOY_USER}@${DEPLOY_SERVER}:${DEPLOY_PATH}/
+                    ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${DEPLOY_SERVER} '
+                        cd ${DEPLOY_PATH}
+                        sed -i "s|^IMAGE_TAG=.*|IMAGE_TAG=${IMAGE_TAG}|" .env
+                        docker pull ${IMAGE} && docker compose up -d ${APP_NAME} && docker image prune -f
+                    '
+                """
+            }
+        }
+
+        // Readiness (not liveness), checked from inside the container:
+        // the management port is intentionally not published to the host.
+        stage('Smoke Test') {
+            when { expression { !isScheduledRun() } }
+            steps {
+                sh """
+                    ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${DEPLOY_SERVER} '
+                        for i in \$(seq 1 60); do
+                            docker exec ${APP_NAME} curl -fsS http://localhost:9091/actuator/health/readiness >/dev/null 2>&1 && exit 0
+                            sleep 5
+                        done
+                        echo "not READY within 300s" >&2; docker logs --tail 80 ${APP_NAME} >&2; exit 1
+                    '
+                """
+            }
+        }
+    }
+
+    post { always { sh 'docker container prune -f || true' } }   // reap orphaned Testcontainers
+}
