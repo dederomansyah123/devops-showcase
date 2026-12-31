@@ -3,7 +3,7 @@
 Build-and-release platform behind a multi-tenant Indonesian pension-fund (DPLK) SaaS.
 **One Jenkins CI → two deploy planes:** Docker Compose over SSH, and Kubernetes GitOps via Argo CD.
 
-> Interactive one-pager: _(paste your published link here)_
+> LinkedIn: [linkedin.com/in/dederomansyah123](https://www.linkedin.com/in/dederomansyah123)
 > Author: **Dede Romansyah** · DevOps Engineer
 
 ![Jenkins](https://img.shields.io/badge/CI-Jenkins-D24939?logo=jenkins&logoColor=white)
